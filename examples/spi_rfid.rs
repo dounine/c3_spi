@@ -6,6 +6,7 @@
     holding buffers for the duration of a data transfer."
 )]
 
+use core::cell::RefCell;
 use critical_section::Mutex;
 use defmt::info;
 use dwm1000::DWM1000;
@@ -17,10 +18,12 @@ use esp_println::{print, println};
 use hal::clock::CpuClock;
 use hal::delay::Delay;
 use hal::dma::{DmaRxBuf, DmaTxBuf};
-use hal::dma_buffers;
+use hal::{dma_buffers, handler};
 use hal::gpio::interconnect::{OutputSignal, PeripheralOutput};
-use hal::gpio::{InputConfig, InputPin, Level, Output, OutputConfig, OutputPin};
+use hal::gpio::{Event, Input, InputConfig, InputPin, Io, Level, Output, OutputConfig, OutputPin};
 use hal::i2c::master::SoftwareTimeout::PerByte;
+use hal::interrupt::Priority;
+use hal::interrupt::software::{SoftwareInterrupt, SoftwareInterruptControl};
 use hal::ledc::channel::ChannelIFace;
 use hal::ledc::timer::TimerIFace;
 use hal::ledc::{channel, timer, LSGlobalClkSource, Ledc, LowSpeed};
@@ -59,20 +62,54 @@ fn print_hex_bytes(data: &[u8]) {
     info!("");
 }
 
+static SWINT0: Mutex<RefCell<Option<SoftwareInterrupt<0>>>> = Mutex::new(RefCell::new(None));
+
+// 5. 中断服务程序（需短小高效）
+#[handler(priority = Priority::Priority1)]
+fn swint0_handler(){
+    // ... 执行快速逻辑（如设置标志位）
+    critical_section::with(|cs| {
+        if let Some(swint) = SWINT0.borrow_ref(cs).as_ref() {
+            info!("触发中断了");
+            swint.reset();
+        }
+    })
+}
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) {
     // generator version: 0.5.0
     rtt_target::rtt_init_defmt!();
 
     esp_alloc::heap_allocator!(size: 64 * 1024);
-
     let config = hal::Config::default().with_cpu_clock(CpuClock::max());
 
     let peripherals = hal::init(config);
-
     let time = TimerGroup::new(peripherals.TIMG1);
-
     esp_hal_embassy::init(time.timer0);
+    // let mut io = Io::new(peripherals.IO_MUX);
+    // io.set_interrupt_handler(swint0_handler);
+
+    // let fire = Input::new(peripherals.GPIO10,InputConfig::default()).listen(Event::AnyEdge);
+
+    // 1. 初始化软件中断控制器
+    let mut sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    critical_section::with(|cs| {
+        // 2. 绑定中断服务程序（ISR）
+        sw_int
+            .software_interrupt0
+            .set_interrupt_handler(swint0_handler);
+        // 3. 存储中断对象到全局变量
+        SWINT0
+            .borrow_ref_mut(cs)
+            .replace(sw_int.software_interrupt0);
+    });
+    Timer::after(Duration::from_secs(1)).await;
+    critical_section::with(|cs| {
+        if let Some(swint) = SWINT0.borrow_ref(cs).as_ref() {
+            swint.raise(); // 主动触发软件中断
+        } 
+    });
+
 
     let irq = peripherals.GPIO10;
 
